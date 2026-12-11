@@ -158,7 +158,7 @@ function C2paScanner(config) {
     function _toSegmentInput(response) {
         const request = response && response.request && response.request.customData &&
             response.request.customData.request;
-        if (!request || !_hasSegmentBytes(response.data)) {
+        if (!request || !_isSuccessful(response) || !_hasSegmentBytes(response.data)) {
             return null;
         }
 
@@ -198,6 +198,11 @@ function C2paScanner(config) {
             return SEGMENT_KIND_MEDIA;
         }
         return null;
+    }
+
+    // An error response, such as 404 or 425 Too Early, has a body that isn't a segment.
+    function _isSuccessful(response) {
+        return typeof response.status !== 'number' || (response.status >= 200 && response.status <= 299);
     }
 
     function _hasSegmentBytes(data) {

@@ -374,6 +374,21 @@ describe('C2paScanner', function () {
 
             expect(returned).to.equal(response);
         });
+
+        it('should ignore an error response such as 425 Too Early', async () => {
+            const response = createResponse({
+                type: HTTPRequest.MEDIA_SEGMENT_TYPE,
+                mediaType: 'video',
+                url: 'https://cdn.example/live/chunk-stream3-00008.m4s',
+                data: bufferFrom([84, 111, 111])
+            });
+            response.status = 425;
+
+            const returned = await intercept(response);
+
+            expect(returned).to.equal(response);
+            expect(handledSegments.length).to.equal(0);
+        });
     });
 
     describe('with the validation coordinator', function () {
