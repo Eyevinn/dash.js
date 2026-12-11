@@ -156,7 +156,8 @@ function C2paScanner(config) {
     }
 
     function _toSegmentInput(response) {
-        const request = response && response.request && response.request.customData && response.request.customData.request;
+        const request = response && response.request && response.request.customData &&
+            response.request.customData.request;
         if (!request || !_hasSegmentBytes(response.data)) {
             return null;
         }

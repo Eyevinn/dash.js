@@ -41,7 +41,8 @@
 
 /**
  * The provenance status assigned to a media segment.
- * @typedef {('valid'|'invalid'|'replayed'|'reordered'|'missing'|'continuityInvalid'|'continuityUnsupported'|'unverified')} C2paSegmentStatus
+ * @typedef {('valid'|'invalid'|'replayed'|'reordered'|'missing'|'continuityInvalid'|'continuityUnsupported'|
+ *     'unverified')} C2paSegmentStatus
  */
 
 /**
