@@ -126,7 +126,9 @@ function FetchLoader() {
                     time: calculatedDownloadTime
                 });
 
-                commonMediaResponse.data = receivedData.buffer;
+                // receivedData can be a view into a buffer whose start was already passed on
+                // through onprogress. Copy the bytes so that only the remaining ones are returned.
+                commonMediaResponse.data = receivedData.slice().buffer;
             }
             commonMediaRequest.customData.onloadend();
         }

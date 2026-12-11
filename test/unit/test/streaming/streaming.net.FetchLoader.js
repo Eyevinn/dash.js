@@ -1,6 +1,8 @@
 import FetchLoader from '../../../../src/streaming/net/FetchLoader.js';
+import BoxParser from '../../../../src/streaming/utils/BoxParser.js';
 
 import {expect} from 'chai';
+import sinon from 'sinon';
 
 const context = {};
 
@@ -18,5 +20,75 @@ describe('FetchLoader', function () {
         let result300MB = fetchLoader.calculateDownloadedTime(JSON.parse(Data300MB), 2405464);
         expect(result1MB).to.be.above(10000);
         expect(result300MB).to.be.below(200);
+    });
+
+    describe('when a segment ends with a box after its last mdat', function () {
+        let fetchStub;
+
+        function box(type, payloadLength) {
+            const size = 8 + payloadLength;
+            const bytes = new Uint8Array(size);
+            new DataView(bytes.buffer).setUint32(0, size);
+            for (let i = 0; i < 4; i++) {
+                bytes[4 + i] = type.charCodeAt(i);
+            }
+            bytes.fill(type.charCodeAt(0), 8);
+            return Array.from(bytes);
+        }
+
+        function load(reads) {
+            fetchStub = sinon.stub(window, 'fetch').resolves(new Response(new ReadableStream({
+                start(controller) {
+                    reads.forEach((read) => controller.enqueue(new Uint8Array(read)));
+                    controller.close();
+                }
+            })));
+            fetchLoader = FetchLoader(context).create();
+            fetchLoader.setConfig({ boxParser: BoxParser(context).getInstance() });
+            const passedOn = [];
+            const commonMediaResponse = {};
+            return new Promise((resolve) => {
+                const commonMediaRequest = {
+                    url: 'https://cdn.example/live/1.m4s',
+                    method: 'GET',
+                    customData: {
+                        onprogress: (event) => {
+                            if (event.data) {
+                                passedOn.push(...new Uint8Array(event.data));
+                            }
+                        },
+                        onloadend: () => resolve({
+                            passedOn,
+                            rest: Array.from(new Uint8Array(commonMediaResponse.data))
+                        })
+                    }
+                };
+                fetchLoader.load(commonMediaRequest, commonMediaResponse);
+            });
+        }
+
+        afterEach(() => {
+            fetchStub.restore();
+        });
+
+        it('should return only the trailing box when it arrives with the media', async () => {
+            const media = box('moof', 4).concat(box('mdat', 6));
+            const trailer = box('uuid', 16);
+
+            const { passedOn, rest } = await load([media.concat(trailer)]);
+
+            expect(passedOn).to.deep.equal(media);
+            expect(rest).to.deep.equal(trailer);
+        });
+
+        it('should return only the trailing box when it arrives in a read of its own', async () => {
+            const media = box('moof', 4).concat(box('mdat', 6));
+            const trailer = box('uuid', 16);
+
+            const { passedOn, rest } = await load([media, trailer]);
+
+            expect(passedOn).to.deep.equal(media);
+            expect(rest).to.deep.equal(trailer);
+        });
     });
 });
