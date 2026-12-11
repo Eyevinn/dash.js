@@ -30,6 +30,7 @@
  */
 import FactoryMaker from '../../core/FactoryMaker.js';
 import Debug from '../../core/Debug.js';
+import Events from '../../core/events/Events.js';
 import { HTTPRequest } from '../vo/metrics/HTTPRequest.js';
 import { DEFAULT_C2PA_MEDIA_TYPES, SEGMENT_KIND_INIT, SEGMENT_KIND_MEDIA } from './C2paOptions.js';
 
@@ -69,8 +70,13 @@ const SEGMENT_ROLE_PREFIX_PATTERN = /^(?:init|chunk)-/;
  * normalizes each chunk into a {@link SegmentInput} and forwards it to the injected segment
  * handler. The response is always returned unmodified and the handler is never awaited, so
  * scanning can never alter or block the fetch to MSE path.
+ *
+ * In low-latency mode, the fetch loader passes each completed part of a segment on to MSE
+ * as it arrives, and the response holds only the bytes after the last part. With an event
+ * bus, the scanner keeps a copy of those parts and forwards the whole segment.
  * @param {Object} config
  * @param {Object} config.customParametersModel Exposes addResponseInterceptor / removeResponseInterceptor.
+ * @param {Object} [config.eventBus] dash.js EventBus, for the parts of low-latency segments.
  * @param {function(SegmentInput):*} [config.segmentHandler] Consumer of the normalized chunk.
  * @param {Array.<string>} [config.mediaTypes] Media types to scan; defaults to video and audio.
  * @param {function(): Array.<string>} [config.getMediaTypes] Returns the media types to scan,
@@ -84,6 +90,7 @@ function C2paScanner(config) {
     config = config || {};
     const context = this.context;
     const customParametersModel = config.customParametersModel;
+    const eventBus = config.eventBus;
     const segmentHandler = config.segmentHandler;
     const staticMediaTypes = Array.isArray(config.mediaTypes) ? config.mediaTypes : DEFAULT_C2PA_MEDIA_TYPES.slice();
     const getMediaTypes = typeof config.getMediaTypes === 'function' ? config.getMediaTypes : () => staticMediaTypes;
@@ -93,13 +100,15 @@ function C2paScanner(config) {
         logger,
         interceptor,
         registered,
-        leftOutMediaTypes;
+        leftOutMediaTypes,
+        passedOnParts;
 
     function setup() {
         logger = Debug(context).getInstance().getLogger(instance);
         registered = false;
         interceptor = _interceptResponse;
         leftOutMediaTypes = {};
+        passedOnParts = new WeakMap();
     }
 
     /**
@@ -111,6 +120,9 @@ function C2paScanner(config) {
             return;
         }
         customParametersModel.addResponseInterceptor(interceptor);
+        if (eventBus) {
+            eventBus.on(Events.LOADING_DATA_PROGRESS, _onLoadingDataProgress, instance);
+        }
         registered = true;
     }
 
@@ -123,6 +135,10 @@ function C2paScanner(config) {
             return;
         }
         customParametersModel.removeResponseInterceptor(interceptor);
+        if (eventBus) {
+            eventBus.off(Events.LOADING_DATA_PROGRESS, _onLoadingDataProgress, instance);
+        }
+        passedOnParts = new WeakMap();
         registered = false;
     }
 
@@ -146,6 +162,21 @@ function C2paScanner(config) {
         return Promise.resolve(response);
     }
 
+    /**
+     * Keeps a copy of a part of a low-latency segment that was passed on to MSE before the
+     * request completed. Parts are kept per request object, which is the same object the
+     * response interceptor sees, and are taken when the request completes.
+     * @param {Object} e LOADING_DATA_PROGRESS payload: the request and the part's bytes.
+     */
+    function _onLoadingDataProgress(e) {
+        if (!e || !e.request || !_hasSegmentBytes(e.response)) {
+            return;
+        }
+        const parts = passedOnParts.get(e.request) || [];
+        parts.push(_copySegmentBytes(e.response));
+        passedOnParts.set(e.request, parts);
+    }
+
     function _forwardWithoutBlocking(segmentInput) {
         const result = segmentHandler(segmentInput);
         if (result && typeof result.then === 'function') {
@@ -158,7 +189,16 @@ function C2paScanner(config) {
     function _toSegmentInput(response) {
         const request = response && response.request && response.request.customData &&
             response.request.customData.request;
-        if (!request || !_isSuccessful(response) || !_hasSegmentBytes(response.data)) {
+        if (!request) {
+            return null;
+        }
+        const earlierParts = passedOnParts.get(request);
+        passedOnParts.delete(request);
+        if (!_isSuccessful(response)) {
+            return null;
+        }
+        const bytes = _segmentBytes(earlierParts, response.data);
+        if (!bytes) {
             return null;
         }
 
@@ -184,7 +224,7 @@ function C2paScanner(config) {
         return {
             kind,
             mediaType,
-            bytes: _copySegmentBytes(response.data),
+            bytes,
             segmentNumber: _segmentNumberFromUrl(url),
             trackKey: _trackKeyFromRequest(request, mediaType) || _trackKeyFromUrl(url)
         };
@@ -203,6 +243,35 @@ function C2paScanner(config) {
     // An error response, such as 404 or 425 Too Early, has a body that isn't a segment.
     function _isSuccessful(response) {
         return typeof response.status !== 'number' || (response.status >= 200 && response.status <= 299);
+    }
+
+    /**
+     * Returns a private copy of the whole segment: the parts passed on before the request
+     * completed, followed by the response data. Returns null when the response has no data,
+     * which is the case when the request was aborted, or when there are no bytes at all.
+     * @param {Array.<Uint8Array>|undefined} earlierParts
+     * @param {ArrayBuffer|Uint8Array} data
+     * @returns {?Uint8Array}
+     */
+    function _segmentBytes(earlierParts, data) {
+        if (!data || typeof data.byteLength !== 'number') {
+            return null;
+        }
+        if (!earlierParts) {
+            return data.byteLength > 0 ? _copySegmentBytes(data) : null;
+        }
+        const parts = earlierParts.concat([data instanceof Uint8Array ? data : new Uint8Array(data)]);
+        const length = parts.reduce((sum, part) => sum + part.byteLength, 0);
+        if (length === 0) {
+            return null;
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        parts.forEach((part) => {
+            bytes.set(part, offset);
+            offset += part.byteLength;
+        });
+        return bytes;
     }
 
     function _hasSegmentBytes(data) {

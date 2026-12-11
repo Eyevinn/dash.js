@@ -1,5 +1,7 @@
 import C2paScanner from '../../../../src/streaming/c2pa/C2paScanner.js';
 import C2paValidationCoordinator from '../../../../src/streaming/c2pa/C2paValidationCoordinator.js';
+import EventBus from '../../../../src/core/EventBus.js';
+import Events from '../../../../src/core/events/Events.js';
 import {HTTPRequest} from '../../../../src/streaming/vo/metrics/HTTPRequest.js';
 import {expect} from 'chai';
 
@@ -388,6 +390,99 @@ describe('C2paScanner', function () {
 
             expect(returned).to.equal(response);
             expect(handledSegments.length).to.equal(0);
+        });
+    });
+
+    describe('low-latency segments', function () {
+
+        let eventBus;
+
+        function mediaResponse(data) {
+            return createResponse({
+                type: HTTPRequest.MEDIA_SEGMENT_TYPE,
+                mediaType: 'video',
+                url: 'https://cdn.example/live/chunk-stream3-00009.m4s',
+                data
+            });
+        }
+
+        function passOn(response, values) {
+            eventBus.trigger(Events.LOADING_DATA_PROGRESS, {
+                request: response.request.customData.request,
+                response: bufferFrom(values)
+            });
+        }
+
+        beforeEach(() => {
+            eventBus = EventBus(context).getInstance();
+            scanner = C2paScanner(context).create({
+                customParametersModel,
+                eventBus,
+                segmentHandler: (segmentInput) => handledSegments.push(segmentInput)
+            });
+            scanner.registerInterceptor();
+        });
+
+        afterEach(() => {
+            scanner.detach();
+        });
+
+        it('should forward the parts passed on earlier and the rest as one segment', async () => {
+            const response = mediaResponse(bufferFrom([7, 8]));
+            passOn(response, [1, 2, 3]);
+            passOn(response, [4, 5, 6]);
+
+            const returned = await customParametersModel.interceptors[0](response);
+
+            expect(returned).to.equal(response);
+            expect(Array.from(new Uint8Array(returned.data))).to.deep.equal([7, 8]);
+            expect(handledSegments.length).to.equal(1);
+            expect(Array.from(handledSegments[0].bytes)).to.deep.equal([1, 2, 3, 4, 5, 6, 7, 8]);
+        });
+
+        it('should forward a segment whose response holds no bytes after its parts', async () => {
+            const response = mediaResponse(new ArrayBuffer(0));
+            passOn(response, [1, 2, 3]);
+
+            await customParametersModel.interceptors[0](response);
+
+            expect(handledSegments.length).to.equal(1);
+            expect(Array.from(handledSegments[0].bytes)).to.deep.equal([1, 2, 3]);
+        });
+
+        it('should not forward an aborted request, which has no response data', async () => {
+            const response = mediaResponse(undefined);
+            passOn(response, [1, 2, 3]);
+
+            await customParametersModel.interceptors[0](response);
+
+            expect(handledSegments.length).to.equal(0);
+        });
+
+        it('should drop the parts of a failed attempt when the request is retried', async () => {
+            const failed = mediaResponse(bufferFrom([84, 111, 111]));
+            failed.status = 425;
+            passOn(failed, [1, 2, 3]);
+            await customParametersModel.interceptors[0](failed);
+
+            const retried = mediaResponse(bufferFrom([4, 5]));
+            retried.request.customData.request = failed.request.customData.request;
+            await customParametersModel.interceptors[0](retried);
+
+            expect(handledSegments.length).to.equal(1);
+            expect(Array.from(handledSegments[0].bytes)).to.deep.equal([4, 5]);
+        });
+
+        it('should not collect parts while detached', async () => {
+            const response = mediaResponse(bufferFrom([4, 5]));
+            scanner.detach();
+            passOn(response, [1, 2, 3]);
+            scanner.registerInterceptor();
+
+            await customParametersModel.interceptors[0](response);
+
+            expect(handledSegments.length).to.equal(1);
+            expect(Array.from(handledSegments[0].bytes)).to.deep.equal([4, 5]);
         });
     });
 
